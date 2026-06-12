@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { supabase } from './lib/supabase';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { hasSupabaseConfig, supabase } from './lib/supabase';
 
 type Player = {
   userId: string;
@@ -14,10 +15,28 @@ type ChatBalloon = {
   expires: number;
 };
 
+type Point = {
+  x: number;
+  y: number;
+};
+
+type PlayerPresence = {
+  userId: string;
+  nickname: string;
+  x: number;
+  y: number;
+};
+
 const MAP_SIZE = 2000;
 const MOVE_SPEED = 4;
 const CHAT_DISTANCE = 260;
 const BALLOON_DURATION = 5000;
+const HEARTBEAT_INTERVAL = 1000;
+const PLAYER_TIMEOUT = 3500;
+const PLAYER_CLEANUP_INTERVAL = 1000;
+const REMOTE_INTERPOLATION = 0.22;
+const DEPARTED_IGNORE_DURATION = 30000;
+const DEPARTED_REVIVE_DELAY = 1500;
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
@@ -29,21 +48,106 @@ function distance(a: { x: number; y: number }, b: { x: number; y: number }) {
   return Math.sqrt(dx * dx + dy * dy);
 }
 
+function getMovementKey(event: KeyboardEvent) {
+  switch (event.code) {
+    case 'KeyW':
+      return 'up';
+    case 'KeyS':
+      return 'down';
+    case 'KeyA':
+      return 'left';
+    case 'KeyD':
+      return 'right';
+    default:
+      return null;
+  }
+}
+
+function hasActiveMovement(movement: { up: boolean; down: boolean; left: boolean; right: boolean }) {
+  return movement.up || movement.down || movement.left || movement.right;
+}
+
 function App() {
   const [nameInput, setNameInput] = useState('');
   const [nickname, setNickname] = useState('');
   const [userId, setUserId] = useState<string | null>(null);
   const [player, setPlayer] = useState({ x: MAP_SIZE / 2, y: MAP_SIZE / 2 });
   const [players, setPlayers] = useState<Record<string, Player>>({});
+  const [remotePositions, setRemotePositions] = useState<Record<string, Point>>({});
   const [chatText, setChatText] = useState('');
   const [balloons, setBalloons] = useState<Record<string, ChatBalloon>>({});
   const [statusMessage, setStatusMessage] = useState('서버에 연결 중입니다.');
   const movementRef = useRef({ up: false, down: false, left: false, right: false });
-  const channelRef = useRef<any>(null);
+  const channelRef = useRef<RealtimeChannel | null>(null);
   const playerRef = useRef(player);
   const lastMoveSent = useRef<number>(0);
+  const lastPresenceSent = useRef<number>(0);
+  const realtimeReadyRef = useRef(false);
+  const departedPlayersRef = useRef<Record<string, number>>({});
 
   const localNickname = nickname;
+
+  const getDepartedAge = useCallback((remoteUserId: string) => {
+    const departedAt = departedPlayersRef.current[remoteUserId];
+    if (!departedAt) return null;
+
+    const age = Date.now() - departedAt;
+    if (age > DEPARTED_IGNORE_DURATION) {
+      delete departedPlayersRef.current[remoteUserId];
+      return null;
+    }
+
+    return age;
+  }, []);
+
+  const removeRemotePlayer = useCallback((remoteUserId: string) => {
+    departedPlayersRef.current[remoteUserId] = Date.now();
+
+    setPlayers((prev) => {
+      const next = { ...prev };
+      delete next[remoteUserId];
+      return next;
+    });
+
+    setRemotePositions((prev) => {
+      const next = { ...prev };
+      delete next[remoteUserId];
+      return next;
+    });
+
+    setBalloons((prev) => {
+      const next = { ...prev };
+      delete next[remoteUserId];
+      return next;
+    });
+  }, []);
+
+  const canAcceptRemoteUpdate = useCallback((remoteUserId: string) => {
+    const departedAge = getDepartedAge(remoteUserId);
+    if (departedAge === null) return true;
+    if (departedAge <= DEPARTED_REVIVE_DELAY) return false;
+
+    delete departedPlayersRef.current[remoteUserId];
+    return true;
+  }, [getDepartedAge]);
+
+  const sendMove = useCallback((position: { x: number; y: number }, force = false) => {
+    const now = Date.now();
+    if (!channelRef.current || !realtimeReadyRef.current) return;
+    if (!force && now - lastMoveSent.current <= 90) return;
+
+    void channelRef.current.send({
+      type: 'broadcast',
+      event: 'move',
+      payload: {
+        userId,
+        nickname: localNickname,
+        x: position.x,
+        y: position.y
+      }
+    });
+    lastMoveSent.current = now;
+  }, [localNickname, userId]);
 
   const visiblePlayers = useMemo(() => {
     const current = userId
@@ -57,35 +161,83 @@ function App() {
           }
         }
       : {};
-    return { ...players, ...current };
-  }, [players, player, userId, localNickname]);
+    const smoothedPlayers = Object.fromEntries(
+      Object.entries(players).map(([id, remotePlayer]) => [
+        id,
+        {
+          ...remotePlayer,
+          x: remotePositions[id]?.x ?? remotePlayer.x,
+          y: remotePositions[id]?.y ?? remotePlayer.y
+        }
+      ])
+    );
+
+    return { ...smoothedPlayers, ...current };
+  }, [players, player, remotePositions, userId, localNickname]);
 
   useEffect(() => {
-    if (!userId) return;
+    if (!userId || !supabase) return;
 
-    const channel = supabase.channel('masil-mvp-room');
+    const channel = supabase.channel('masil-mvp-room', {
+      config: {
+        broadcast: { self: false },
+        presence: { key: userId }
+      }
+    });
     channelRef.current = channel;
+    realtimeReadyRef.current = false;
+    let isActive = true;
 
-    const sendEvent = (event: string, payload: any) => {
-      channel.send({ type: 'broadcast', event, payload });
+    const trackSelf = (position = playerRef.current) => {
+      return channel.track({
+        userId,
+        nickname: localNickname,
+        x: position.x,
+        y: position.y
+      });
     };
 
-    channel.on('broadcast', { event: 'join' }, ({ payload }: any) => {
-      if (payload.userId === userId) return;
-      setPlayers((prev) => ({
-        ...prev,
-        [payload.userId]: {
-          userId: payload.userId,
-          nickname: payload.nickname,
-          x: payload.x,
-          y: payload.y,
-          lastSeen: Date.now()
+    channel.on('presence', { event: 'sync' }, () => {
+      const state = channel.presenceState<PlayerPresence>();
+      const now = Date.now();
+
+      setPlayers((prev) => {
+        const next: Record<string, Player> = {};
+
+        Object.entries(state).forEach(([presenceKey, presences]) => {
+          const latest = presences[presences.length - 1];
+          if (!latest || latest.userId === userId) return;
+
+          const remoteId = latest.userId || presenceKey;
+          if (getDepartedAge(remoteId) !== null) return;
+
+          const existingPlayer = prev[remoteId];
+
+          next[remoteId] = {
+            userId: remoteId,
+            nickname: latest.nickname || existingPlayer?.nickname || 'Anon',
+            x: existingPlayer?.x ?? latest.x,
+            y: existingPlayer?.y ?? latest.y,
+            lastSeen: now
+          };
+        });
+
+        return next;
+      });
+    });
+
+    channel.on('presence', { event: 'leave' }, ({ leftPresences }: any) => {
+      leftPresences.forEach((presence: PlayerPresence) => {
+        if (presence.userId) {
+          removeRemotePlayer(presence.userId);
         }
-      }));
+      });
     });
 
     channel.on('broadcast', { event: 'move' }, ({ payload }: any) => {
       if (payload.userId === userId) return;
+      if (!canAcceptRemoteUpdate(payload.userId)) return;
+
       setPlayers((prev) => ({
         ...prev,
         [payload.userId]: {
@@ -100,6 +252,26 @@ function App() {
           lastSeen: Date.now()
         }
       }));
+    });
+
+    channel.on('broadcast', { event: 'heartbeat' }, ({ payload }: any) => {
+      if (payload.userId === userId) return;
+      if (!canAcceptRemoteUpdate(payload.userId)) return;
+
+      setPlayers((prev) => {
+        const existingPlayer = prev[payload.userId];
+
+        return {
+          ...prev,
+          [payload.userId]: {
+            userId: payload.userId,
+            nickname: payload.nickname || existingPlayer?.nickname || 'Anon',
+            x: existingPlayer?.x ?? payload.x,
+            y: existingPlayer?.y ?? payload.y,
+            lastSeen: Date.now()
+          }
+        };
+      });
     });
 
     channel.on('broadcast', { event: 'chat' }, ({ payload }: any) => {
@@ -117,48 +289,72 @@ function App() {
     });
 
     channel.on('broadcast', { event: 'leave' }, ({ payload }: any) => {
-      setPlayers((prev) => {
-        const next = { ...prev };
-        delete next[payload.userId];
-        return next;
-      });
+      if (payload.userId) {
+        removeRemotePlayer(payload.userId);
+      }
     });
 
-    (async () => {
-      setStatusMessage('서버 연결 중...');
-      const { error } = await channel.subscribe();
-      if (error) {
-        setStatusMessage('실시간 연결에 실패했습니다.');
-        return;
+    setStatusMessage('서버 연결 중...');
+    channel.subscribe((status) => {
+      if (!isActive) return;
+
+      if (status === 'SUBSCRIBED') {
+        void trackSelf();
+        realtimeReadyRef.current = true;
+        lastPresenceSent.current = Date.now();
+        setStatusMessage('접속되었습니다. 다른 사용자와 실시간 동기화 중입니다.');
       }
-      setStatusMessage('접속되었습니다. 다른 사용자와 실시간 동기화 중입니다.');
-      sendEvent('join', {
-        userId,
-        nickname: localNickname,
-        x: player.x,
-        y: player.y
+
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        realtimeReadyRef.current = false;
+        setStatusMessage('실시간 연결이 끊겼습니다. 새로고침 후 다시 시도하세요.');
+      }
+    });
+
+    const heartbeatInterval = window.setInterval(() => {
+      if (!realtimeReadyRef.current) return;
+
+      const position = playerRef.current;
+      void channel.send({
+        type: 'broadcast',
+        event: 'heartbeat',
+        payload: {
+          userId,
+          nickname: localNickname,
+          x: position.x,
+          y: position.y
+        }
       });
-    })();
+    }, HEARTBEAT_INTERVAL);
 
     const cleanupInterval = window.setInterval(() => {
       setPlayers((prev) => {
         const next: Record<string, Player> = {};
-        const threshold = Date.now() - 25000;
+        const threshold = Date.now() - PLAYER_TIMEOUT;
         Object.values(prev).forEach((playerItem) => {
           if (playerItem.lastSeen >= threshold) {
             next[playerItem.userId] = playerItem;
+          } else {
+            departedPlayersRef.current[playerItem.userId] = Date.now();
           }
         });
         return next;
       });
-    }, 5000);
+    }, PLAYER_CLEANUP_INTERVAL);
 
     return () => {
+      isActive = false;
+      realtimeReadyRef.current = false;
+      window.clearInterval(heartbeatInterval);
       window.clearInterval(cleanupInterval);
-      sendEvent('leave', { userId });
+      void channel.untrack();
+      void channel.send({ type: 'broadcast', event: 'leave', payload: { userId } });
       channel.unsubscribe();
+      if (channelRef.current === channel) {
+        channelRef.current = null;
+      }
     };
-  }, [userId, localNickname]);
+  }, [canAcceptRemoteUpdate, getDepartedAge, removeRemotePlayer, userId, localNickname]);
 
   useEffect(() => {
     const updateBalloons = () => {
@@ -182,38 +378,73 @@ function App() {
   }, [player]);
 
   useEffect(() => {
+    let animationFrame = 0;
+
+    const tick = () => {
+      setRemotePositions((prev) => {
+        const next: Record<string, Point> = {};
+        let changed = false;
+
+        Object.entries(players).forEach(([id, target]) => {
+          const current = prev[id] ?? { x: target.x, y: target.y };
+          const dx = target.x - current.x;
+          const dy = target.y - current.y;
+          const distanceToTarget = Math.hypot(dx, dy);
+          const shouldSnap = distanceToTarget < 0.5;
+
+          next[id] = shouldSnap
+            ? { x: target.x, y: target.y }
+            : {
+                x: current.x + dx * REMOTE_INTERPOLATION,
+                y: current.y + dy * REMOTE_INTERPOLATION
+              };
+
+          if (
+            !prev[id] ||
+            Math.abs(next[id].x - current.x) > 0.01 ||
+            Math.abs(next[id].y - current.y) > 0.01
+          ) {
+            changed = true;
+          }
+        });
+
+        if (Object.keys(prev).length !== Object.keys(next).length) {
+          changed = true;
+        }
+
+        return changed ? next : prev;
+      });
+
+      animationFrame = window.requestAnimationFrame(tick);
+    };
+
+    animationFrame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [players]);
+
+  useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable) {
+        return;
+      }
+
       if (event.repeat) return;
-      switch (event.key.toLowerCase()) {
-        case 'w':
-          movementRef.current.up = true;
-          break;
-        case 's':
-          movementRef.current.down = true;
-          break;
-        case 'a':
-          movementRef.current.left = true;
-          break;
-        case 'd':
-          movementRef.current.right = true;
-          break;
+      const movementKey = getMovementKey(event);
+      if (movementKey) {
+        event.preventDefault();
+        movementRef.current[movementKey] = true;
       }
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      switch (event.key.toLowerCase()) {
-        case 'w':
-          movementRef.current.up = false;
-          break;
-        case 's':
-          movementRef.current.down = false;
-          break;
-        case 'a':
-          movementRef.current.left = false;
-          break;
-        case 'd':
-          movementRef.current.right = false;
-          break;
+      const movementKey = getMovementKey(event);
+      if (movementKey) {
+        event.preventDefault();
+        movementRef.current[movementKey] = false;
+        if (!hasActiveMovement(movementRef.current)) {
+          sendMove(playerRef.current, true);
+        }
       }
     };
 
@@ -223,7 +454,7 @@ function App() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, []);
+  }, [sendMove]);
 
   useEffect(() => {
     let animationFrame = 0;
@@ -235,23 +466,21 @@ function App() {
         const dy = (movement.down ? 1 : 0) - (movement.up ? 1 : 0);
         if (dx !== 0 || dy !== 0) {
           setPlayer((prev) => {
+            const length = Math.hypot(dx, dy) || 1;
             const next = {
-              x: clamp(prev.x + dx * MOVE_SPEED, 0, MAP_SIZE),
-              y: clamp(prev.y + dy * MOVE_SPEED, 0, MAP_SIZE)
+              x: clamp(prev.x + (dx / length) * MOVE_SPEED, 0, MAP_SIZE),
+              y: clamp(prev.y + (dy / length) * MOVE_SPEED, 0, MAP_SIZE)
             };
             const now = Date.now();
-            if (channelRef.current && now - lastMoveSent.current > 90) {
-              channelRef.current.send({
-                type: 'broadcast',
-                event: 'move',
-                payload: {
-                  userId,
-                  nickname: localNickname,
-                  x: next.x,
-                  y: next.y
-                }
+            sendMove(next);
+            if (channelRef.current && realtimeReadyRef.current && now - lastPresenceSent.current > 5000) {
+              void channelRef.current.track({
+                userId,
+                nickname: localNickname,
+                x: next.x,
+                y: next.y
               });
-              lastMoveSent.current = now;
+              lastPresenceSent.current = now;
             }
             return next;
           });
@@ -262,25 +491,32 @@ function App() {
 
     animationFrame = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(animationFrame);
-  }, [userId, localNickname]);
+  }, [sendMove, userId, localNickname]);
 
   useEffect(() => {
-    const handleBeforeUnload = () => {
+    const sendLeave = () => {
       if (channelRef.current && userId) {
-        channelRef.current.send({ type: 'broadcast', event: 'leave', payload: { userId } });
+        void channelRef.current.send({ type: 'broadcast', event: 'leave', payload: { userId } });
+        void channelRef.current.untrack();
       }
     };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+
+    window.addEventListener('pagehide', sendLeave);
+    window.addEventListener('beforeunload', sendLeave);
+    return () => {
+      window.removeEventListener('pagehide', sendLeave);
+      window.removeEventListener('beforeunload', sendLeave);
+    };
   }, [userId]);
 
   const submitLogin = (isAnonymous = false) => {
     const id = crypto.randomUUID();
+    const trimmedName = nameInput.trim().slice(0, 20);
     setUserId(id);
     setNickname(
       isAnonymous
         ? `Anon${Math.floor(Math.random() * 1000)}`
-        : nameInput.trim().slice(0, 20)
+        : trimmedName || `Anon${Math.floor(Math.random() * 1000)}`
     );
   };
 
@@ -295,6 +531,11 @@ function App() {
         expires: Date.now() + BALLOON_DURATION
       }
     }));
+
+    if (!realtimeReadyRef.current) {
+      setStatusMessage('실시간 연결 대기 중입니다. 잠시 후 다시 시도하세요.');
+      return;
+    }
 
     channelRef.current?.send({
       type: 'broadcast',
@@ -312,6 +553,20 @@ function App() {
 
   const playerEntries = Object.values(visiblePlayers);
   const onlineCount = playerEntries.length;
+
+  if (!hasSupabaseConfig) {
+    return (
+      <div className="login-screen">
+        <div className="login-card">
+          <h1>MASIL MVP</h1>
+          <p>Supabase 연결 정보가 아직 예시값입니다.</p>
+          <p className="hint">
+            `.env`의 `VITE_SUPABASE_URL`과 `VITE_SUPABASE_ANON_KEY`를 실제 프로젝트 값으로 바꾸고 dev server를 다시 시작하세요.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (!userId) {
     return (
